@@ -13,6 +13,9 @@ from datetime import datetime, timedelta
 import json
 import os
 
+
+EPSILON = 1e-9
+
 CONFIG_PATH = "ahp_config.json"
 
 
@@ -68,8 +71,47 @@ def save_config():
 
 
 
-sap_df = pd.read_excel("Datos.xlsx", sheet_name="SAP")
-solomon_df = pd.read_excel("Datos.xlsx", sheet_name="SOLOMON")
+def read_excel_with_logging(filename, **kwargs):
+    file_path = os.path.abspath(filename)
+    print(f"Extrayendo datos desde: {file_path}")
+    return pd.read_excel(file_path, **kwargs)
+
+
+def format_ind_range(lower, upper, weight, is_last):
+    try:
+        lower_val = float(lower)
+        upper_val = float(upper)
+        weight_val = float(weight)
+    except (TypeError, ValueError):
+        return f"{lower} – {upper}: subpeso {weight}"
+
+    lower_text = f"{lower_val:.4f}"
+    upper_text = f"{upper_val:.4f}"
+    comparison = "≤ valor ≤" if is_last else "≤ valor <"
+    return f"{lower_text} {comparison} {upper_text}: subpeso {weight_val:.2f}"
+
+
+def describe_ind_subcriteria():
+    ranges = subcriteria_config.get("IND", [])
+    if not ranges:
+        return "No hay subcriterios configurados para IND."
+
+    lines = []
+    for idx, (lower, upper, weight) in enumerate(ranges):
+        lines.append(format_ind_range(lower, upper, weight, idx == len(ranges) - 1))
+
+    ind_weight = weights.get("IND", default_config["weights"]["IND"])
+    header = [
+        "Rangos de subcriterios para IND:",
+        f"Peso principal IND: {float(ind_weight):.2f}",
+        "",
+        *lines,
+    ]
+    return "\n".join(header)
+
+
+sap_df = read_excel_with_logging("Datos.xlsx", sheet_name="SAP")
+solomon_df = read_excel_with_logging("Datos.xlsx", sheet_name="SOLOMON")
 
 
 sap_df['Fecha de inicio extrema'] = pd.to_datetime(sap_df['Fecha de inicio extrema'], errors='coerce')
@@ -112,7 +154,7 @@ def calculate_criteria(selected_year, selected_month):
     
     merged = tag_df.set_index('TAG').join([ff, cos, hh, cri, cd, dd]).fillna(0).reset_index()
     
-    kedc_df = pd.read_excel("kEDC.xlsx")
+    kedc_df = read_excel_with_logging("kEDC.xlsx")
     
     solomon_filtered = solomon_filtered.copy()
     solomon_filtered['Año'] = solomon_filtered['Fecha'].dt.year
@@ -139,35 +181,87 @@ def calculate_criteria(selected_year, selected_month):
 
     return merged
 
-def apply_ahp_scoring(df):
-    def get_score(criterion, value):
-        if criterion == "CRI":
-            for cat, weight in subcriteria_config["CRI"]:
-                if str(value).upper() == cat:
-                    return weight
-            return 0.0
-        else:
-            for lower, upper, weight in subcriteria_config.get(criterion, []):
-                if lower == 0 and value == 0:
-                    return weight
-                if lower <= value < upper:
-                    return weight
-            return 0.0
+def resolve_numeric_subcriterion(criterion, value):
+    ranges = subcriteria_config.get(criterion, [])
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError):
+        return None
 
+    if not ranges:
+        return None
+
+    for idx, (lower, upper, weight) in enumerate(ranges):
+        lower_val = float(lower)
+        upper_val = float(upper)
+        weight_val = float(weight)
+
+        if abs(lower_val) <= EPSILON and abs(numeric_value) <= EPSILON:
+            return weight_val, lower_val, upper_val, idx == len(ranges) - 1
+
+        lower_check = numeric_value >= lower_val - EPSILON
+        upper_with_tolerance = numeric_value <= upper_val + EPSILON
+
+        if not lower_check or not upper_with_tolerance:
+            continue
+
+        if idx < len(ranges) - 1 and numeric_value >= upper_val - EPSILON:
+            continue
+
+        return weight_val, lower_val, upper_val, idx == len(ranges) - 1
+
+    return None
+
+
+def resolve_subcriterion(criterion, value):
+    if criterion == "CRI":
+        for cat, weight in subcriteria_config.get("CRI", []):
+            if str(value).upper() == cat:
+                return float(weight), f"Categoría {cat}"
+        return 0.0, "Sin coincidencia"
+
+    match = resolve_numeric_subcriterion(criterion, value)
+    if not match:
+        return 0.0, "Fuera de rango"
+
+    weight_val, lower_val, upper_val, is_last = match
+    comparator = "≤" if is_last else "<"
+    detail = f"{lower_val:.6f} ≤ valor {comparator} {upper_val:.6f}"
+    return weight_val, detail
+
+
+def apply_ahp_scoring(df):
     total_scores = []
     contribution_tracker = {f"{crit}_TOTAL": [] for crit in weights}
+    sub_weight_tracker = {f"{crit}_SUBPESO": [] for crit in weights}
+    ind_detail_tracker = []
+
     for _, row in df.iterrows():
         score = 0.0
+        ind_detail = "Fuera de rango"
+
         for crit in weights:
             raw_value = row.get(crit, 0)
-            sub_score = get_score(crit, raw_value)
-            contribution = weights[crit] * sub_score
+            sub_score, detail = resolve_subcriterion(crit, raw_value)
+            sub_weight_tracker[f"{crit}_SUBPESO"].append(sub_score)
+
+            if crit == "IND":
+                ind_detail = detail
+
+            contribution = float(weights[crit]) * float(sub_score)
             contribution_tracker[f"{crit}_TOTAL"].append(contribution)
             score += contribution
+
+        ind_detail_tracker.append(ind_detail)
         total_scores.append(score)
+
+    for column_name, values in sub_weight_tracker.items():
+        df[column_name] = values
 
     for column_name, values in contribution_tracker.items():
         df[column_name] = values
+
+    df['IND_RANGO'] = ind_detail_tracker
     df['AHP_SCORE'] = total_scores
     return df.sort_values(by='AHP_SCORE', ascending=False).reset_index(drop=True)
 
@@ -292,35 +386,62 @@ COLUMN_LABELS = {
     "HH": "MTTR",
     "CRI": "CRIT. ABC",
     "IND": "IND.",
+    "IND_VALOR": "IND BRUTO",
     "Eventos_SOL": "N° EVENTOS",
     "Puntaje AHP": "PUNTAJE AHP",
-    "Ranking": "Ranking"
+    "Ranking": "Ranking",
+    "IND_RANGO": "IND RANGO"
 }
+
+for criterion_key in ['FF', 'COS', 'HH', 'CRI', 'CD', 'IND']:
+    COLUMN_LABELS.setdefault(f"{criterion_key}_SUBPESO", f"{criterion_key} SUBPESO")
+    COLUMN_LABELS.setdefault(f"{criterion_key}_TOTAL", f"{criterion_key} TOTAL")
 
 def show_table(dataframe, selected_year, selected_month, weight_snapshot):
     dataframe = dataframe.copy()
 
     dataframe.rename(columns={'AHP_SCORE': 'Puntaje AHP'}, inplace=True)
 
+    if 'IND' in dataframe.columns and 'IND_VALOR' not in dataframe.columns:
+        dataframe['IND_VALOR'] = dataframe['IND']
+
     dataframe.drop(columns=['DD', 'INDISP_REF', 'INDISP_PORCENTAJE'], inplace=True, errors='ignore')
 
 
     cols = list(dataframe.columns)
-    contribution_cols = [f"{crit}_TOTAL" for crit in weights if f"{crit}_TOTAL" in cols]
-    for contrib_col in contribution_cols:
-        cols.remove(contrib_col)
-    if 'Puntaje AHP' in cols:
-        insert_index = cols.index('Puntaje AHP')
-        for offset, contrib_col in enumerate(contribution_cols):
-            cols.insert(insert_index + offset, contrib_col)
 
-    if 'IND' in cols and 'Puntaje AHP' in cols:
-        cols.remove('IND')
-        cols.insert(cols.index('Puntaje AHP'), 'IND')
+    ordered_cols = []
+    base_sequence = ['TAG'] + [crit for crit in ['FF', 'COS', 'HH', 'CRI', 'CD', 'IND'] if crit in cols]
 
-    if 'Eventos_SOL' in cols:
-        cols.remove('Eventos_SOL')
-        cols.insert(cols.index('IND') + 1, 'Eventos_SOL')
+    for base_col in base_sequence:
+        if base_col in cols and base_col not in ordered_cols:
+            ordered_cols.append(base_col)
+
+        sub_col = f"{base_col}_SUBPESO"
+        if sub_col in cols and sub_col not in ordered_cols:
+            ordered_cols.append(sub_col)
+
+        if base_col == 'IND':
+            raw_col = 'IND_VALOR'
+            if raw_col in cols and raw_col not in ordered_cols:
+                ordered_cols.append(raw_col)
+
+            detail_col = 'IND_RANGO'
+            if detail_col in cols and detail_col not in ordered_cols:
+                ordered_cols.append(detail_col)
+
+        total_col = f"{base_col}_TOTAL"
+        if total_col in cols and total_col not in ordered_cols:
+            ordered_cols.append(total_col)
+
+    if 'Eventos_SOL' in cols and 'Eventos_SOL' not in ordered_cols:
+        ordered_cols.append('Eventos_SOL')
+
+    for trailing in ['Puntaje AHP', 'Ranking']:
+        if trailing in cols and trailing not in ordered_cols:
+            ordered_cols.append(trailing)
+
+    cols = ordered_cols + [col for col in cols if col not in ordered_cols]
     dataframe = dataframe[cols]
 
  
@@ -353,7 +474,8 @@ def show_table(dataframe, selected_year, selected_month, weight_snapshot):
     scrollbar.pack(side='right', fill='y')
 
     for col in cols:
-        tree.heading(col, text=col, command=lambda _col=col: sort_column(tree, _col, False))
+        heading_text = COLUMN_LABELS.get(col, col)
+        tree.heading(col, text=heading_text, command=lambda _col=col: sort_column(tree, _col, False))
         tree.column(col, anchor='center', width=120)
 
     for _, row in dataframe.iterrows():
@@ -366,10 +488,16 @@ def show_table(dataframe, selected_year, selected_month, weight_snapshot):
                 formatted.append(f"{val:,.1f}")
             elif col == 'IND':
                 formatted.append(f"{val * 100:.1f}%")
+            elif col == 'IND_VALOR':
+                formatted.append(f"{val:.6f}")
             elif col == 'Eventos_SOL':
                 formatted.append(f"{int(val)}")
             elif col.endswith('_TOTAL'):
                 formatted.append(f"{val:.3f}")
+            elif col.endswith('_SUBPESO'):
+                formatted.append(f"{val:.3f}")
+            elif col == 'IND_RANGO':
+                formatted.append(str(val))
             elif col == 'Puntaje AHP':
                 formatted.append(f"{val:.3f}")
             elif col == 'Ranking':
@@ -427,7 +555,13 @@ def open_selection_window(prev_year=None, prev_month=None, prev_weights=None):
         tk.Entry(root, textvariable=weight_vars[crit], width=6).grid(row=3, column=i)
         tk.Button(root, text="Editar\nsubcriterio", width=12,
           command=lambda c=crit: edit_subcriteria_popup(c)).grid(row=4, column=i)
- 
+
+    def show_ind_ranges():
+        messagebox.showinfo("Subcriterios de IND", describe_ind_subcriteria())
+
+    tk.Button(root, text="Ver rangos IND", width=12,
+              command=show_ind_ranges).grid(row=5, column=5, pady=5)
+
     def on_submit():
         try:
             selected_month = int(month_var.get())
@@ -452,9 +586,9 @@ def open_selection_window(prev_year=None, prev_month=None, prev_weights=None):
             weights[crit] = float(weight_vars[crit].get())
         save_config()
         messagebox.showinfo("Guardado", "Pesos guardados correctamente.")
-    
-    tk.Button(root, text="GUARDAR PESOS", width=20, height=2, command=save_weights_only).grid(row=5, column=0, columnspan=6, pady=5)
-    tk.Button(root, text="VER LISTADO", width=20, height=2, command=on_submit).grid(row=6, column=0, columnspan=6, pady=10)
+
+    tk.Button(root, text="GUARDAR PESOS", width=20, height=2, command=save_weights_only).grid(row=6, column=0, columnspan=6, pady=5)
+    tk.Button(root, text="VER LISTADO", width=20, height=2, command=on_submit).grid(row=7, column=0, columnspan=6, pady=10)
     root.mainloop()
 
 load_config()
